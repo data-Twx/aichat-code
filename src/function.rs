@@ -116,7 +116,20 @@ async fn executer_sous_agent(
     // un autre fournisseur configuré pour l’agent appelé.
     let modele_parent = config.read().extract_role().model().clone();
     agent.set_model(modele_parent);
-    let mut input = Input::from_str(config, mission, Some(agent.to_role()));
+    let input = Input::from_str(config, mission, Some(agent.to_role()));
+    let dossier = std::env::current_dir()?;
+    executer_sous_agent_avec_input(config, nom, mission, input, &dossier, progres, abort).await
+}
+
+async fn executer_sous_agent_avec_input(
+    config: &GlobalConfig,
+    nom: &str,
+    mission: &str,
+    mut input: Input,
+    dossier: &Path,
+    progres: Option<&tokio::sync::mpsc::UnboundedSender<Progres>>,
+    abort: AbortSignal,
+) -> Result<Value> {
     input.isoler_outils();
     if let Some(tx) = progres {
         let _ = tx.send(Progres::Ligne(format!("↳ sous-agent {nom} · mission : {mission}")));
@@ -135,10 +148,9 @@ async fn executer_sous_agent(
         if appels.is_empty() {
             let synthese: String = strip_think_tag(&sortie.text).trim().chars().take(4000).collect();
             if synthese.is_empty() { bail!("Le sous-agent n’a fourni aucune synthèse."); }
-            let dossier = std::env::current_dir()?;
-            let verification = crate::citations::rapport(&synthese, &dossier);
-            if nom == "analyst" { crate::citations::memoriser(&synthese, &dossier); }
-            else { crate::citations::memoriser_plan(&synthese, &dossier); }
+            let verification = crate::citations::rapport(&synthese, dossier);
+            if nom == "analyst" { crate::citations::memoriser(&synthese, dossier); }
+            else { crate::citations::memoriser_plan(&synthese, dossier); }
             return Ok(json!({"agent": nom, "synthese": synthese, "verification_citations": verification}));
         }
         let mut resultats = Vec::new();
@@ -2499,6 +2511,57 @@ mod tests_outils_lecture {
         interruption.set_ctrlc();
         let appel = ToolCall::new("fs_write".into(), json!({"path":"ne-pas-creer", "content":"x"}), None);
         assert!(eval_tool_calls_async(&config, vec![appel], interruption).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sous_agent_lit_sans_ecrire_et_conserve_la_session() {
+        assert!(std::env::var_os("FAUX_API_BASE").is_none(), "FAUX_API_BASE doit être absente pour ce test local");
+        assert!(std::env::var_os("FAUX_API_KEY").is_none(), "FAUX_API_KEY doit être absente pour ce test local");
+        let dossier = dossier_test("sous-agent-faux");
+        let source = dossier.join("source.txt");
+        let cible = dossier.join("interdit.txt");
+        fs::write(&source, "contenu synthetique").unwrap();
+        let modele = crate::test_support::FauxModele::demarrer(vec![
+            crate::test_support::reponse_outils(vec![
+                ("lecture", "fs_read", json!({"path": source})),
+                ("ecriture", "fs_write", json!({"path": cible, "content":"interdit"})),
+            ]),
+            crate::test_support::reponse_texte("Synthèse synthétique."),
+        ]).await;
+        let yaml = format!(
+            "model: faux:codeur\nfunction_calling: true\nperm_level: rwx-\nsave: false\nsave_session: false\nclients:\n  - type: openai-compatible\n    name: faux\n    api_base: http://127.0.0.1:{}/v1\n    models:\n      - name: codeur\n        supports_function_calling: true\n        max_input_tokens: 32000\n",
+            modele.port
+        );
+        let mut cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        cfg.setup_model().unwrap();
+        let parent = Agent::integre_pour_test(&cfg, "code").unwrap();
+        cfg.creer_session_temporaire_pour_test();
+        cfg.agent = Some(parent);
+        let analyst = Agent::integre_pour_test(&cfg, "analyst").unwrap();
+        let mut role = crate::config::Role::new("analyst", "Consigne synthétique.");
+        role.sync(&analyst);
+        let config: GlobalConfig = Arc::new(RwLock::new(cfg));
+        let avant = format!("{:?}", config.read().session);
+        let entree = Input::from_str(&config, "mission isolée", Some(role));
+        let resultat = executer_sous_agent_avec_input(
+            &config, "analyst", "mission isolée", entree, &dossier, None, create_abort_signal()
+        ).await.unwrap();
+        assert_eq!(resultat["synthese"], "Synthèse synthétique.");
+        assert!(!cible.exists(), "le sous-agent ne doit pas écrire");
+        let requetes = modele.requetes.lock();
+        assert_eq!(requetes.len(), 2);
+        let outils = requetes[0]["tools"].as_array().unwrap();
+        assert!(outils.iter().any(|o| o["function"]["name"] == "fs_read"));
+        assert!(!outils.iter().any(|o| o["function"]["name"] == "fs_write"));
+        let seconde = requetes[1].to_string();
+        assert!(seconde.contains("contenu synthetique"));
+        assert!(seconde.contains("Outil interdit au sous-agent"));
+        let apres = format!("{:?}", config.read().session);
+        assert_eq!(avant, apres);
+        assert!(config.read().last_message.is_none());
+        drop(requetes);
+        crate::citations::effacer_rapport_test(&dossier);
+        let _ = fs::remove_dir_all(&dossier);
     }
     use parking_lot::RwLock;
     use std::sync::Arc;

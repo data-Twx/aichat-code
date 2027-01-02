@@ -1691,6 +1691,11 @@ impl Config {
     }
 
     #[cfg(test)]
+    pub(crate) fn creer_session_temporaire_pour_test(&mut self) {
+        self.session = Some(Session::new(self, TEMP_SESSION_NAME));
+    }
+
+    #[cfg(test)]
     pub(crate) fn activer_agent_et_session_en_memoire(&mut self, agent: Agent) -> Result<()> {
         self.save = false;
         self.save_session = Some(false);

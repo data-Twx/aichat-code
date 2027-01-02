@@ -12,6 +12,8 @@ mod citations;
 mod memoire;
 mod snapshot;
 mod todo;
+#[cfg(test)]
+mod test_support;
 #[macro_use]
 mod utils;
 
