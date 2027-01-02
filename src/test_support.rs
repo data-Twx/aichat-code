@@ -12,6 +12,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 pub struct FauxModele {
     pub port: u16,
     pub requetes: Arc<Mutex<Vec<Value>>>,
+    pub requete_bloquee: Arc<tokio::sync::Notify>,
     serveur: JoinHandle<()>,
 }
 
@@ -28,20 +29,36 @@ impl FauxModele {
         let requetes = Arc::new(Mutex::new(Vec::new()));
         let partage = requetes.clone();
         let reponses = Arc::new(Mutex::new(VecDeque::from(reponses)));
+        let requete_bloquee = Arc::new(tokio::sync::Notify::new());
+        let signal = requete_bloquee.clone();
         let serveur = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let mut connexions = tokio::task::JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    resultat = listener.accept() => match resultat {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                    _ = connexions.join_next(), if !connexions.is_empty() => continue,
+                };
                 let requetes = partage.clone();
                 let reponses = reponses.clone();
-                tokio::spawn(async move {
+                let signal = signal.clone();
+                connexions.spawn(async move {
                     let service = service_fn(move |req: http::Request<Incoming>| {
                         let requetes = requetes.clone();
                         let reponses = reponses.clone();
+                        let signal = signal.clone();
                         async move {
                             let body = req.into_body().collect().await.unwrap().to_bytes();
                             let body: Value = serde_json::from_slice(&body).unwrap();
                             requetes.lock().push(body);
                             let reponse = reponses.lock().pop_front()
                                 .unwrap_or_else(|| json!({"error":{"message":"Aucune réponse synthétique restante"}}));
+                            if reponse.get("__attente").and_then(Value::as_bool) == Some(true) {
+                                signal.notify_one();
+                                std::future::pending::<()>().await;
+                            }
                             Ok::<_, Infallible>(Response::builder().status(200)
                                 .header("content-type", "application/json")
                                 .body(Full::new(Bytes::from(reponse.to_string()))).unwrap())
@@ -52,7 +69,7 @@ impl FauxModele {
                 });
             }
         });
-        Self { port, requetes, serveur }
+        Self { port, requetes, requete_bloquee, serveur }
     }
 }
 

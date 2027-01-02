@@ -178,7 +178,10 @@ where
         spinner_ret?;
         task_ret
     } else {
-        task.await
+        tokio::select! {
+            ret = task => ret,
+            _ = wait_abort_signal(&abort_signal) => bail!("Interrompu."),
+        }
     }
 }
 

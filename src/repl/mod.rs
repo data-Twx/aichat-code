@@ -1472,6 +1472,161 @@ mod tests_bout_en_bout {
     use std::sync::Arc;
     use tokio::net::TcpListener;
 
+    /// Lance le scénario dans un processus isolé : aucune variable d'API ni
+    /// configuration utilisateur ne peut influencer la destination du modèle.
+    #[test]
+    fn auto_avec_modele_factice_en_processus_isole() {
+        let dossier = std::env::temp_dir().join(format!("aichat-auto-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dossier).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut enfant = std::process::Command::new(executable)
+            .args(["--exact", "repl::tests_bout_en_bout::scenario_auto_isole", "--ignored", "--nocapture"])
+            .env_clear()
+            .env("HOME", &dossier)
+            .env("AICHAT_CONFIG_DIR", dossier.join("configuration"))
+            .env("AICHAT_SCENARIO_TEST_ISOLE", &dossier)
+            .env("RUST_TEST_THREADS", "1")
+            .current_dir(&dossier)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let debut = std::time::Instant::now();
+        let depasse = loop {
+            if enfant.try_wait().unwrap().is_some() { break false; }
+            if debut.elapsed() > std::time::Duration::from_secs(45) {
+                let _ = enfant.kill();
+                break true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let resultat = enfant.wait_with_output().unwrap();
+        let code = resultat.status;
+        let stdout = String::from_utf8_lossy(&resultat.stdout);
+        let stderr = String::from_utf8_lossy(&resultat.stderr);
+        let _ = std::fs::remove_dir_all(&dossier);
+        assert!(!depasse, "scénario .auto interrompu après 45 secondes");
+        assert!(code.success(), "scénario .auto échoué :\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "le scénario enfant n'a pas été exécuté : {stdout}");
+    }
+
+    #[tokio::test]
+    #[ignore = "exécuté par auto_avec_modele_factice_en_processus_isole"]
+    async fn scenario_auto_isole() {
+        let dossier = std::env::current_dir().unwrap();
+        assert_eq!(std::env::var_os("AICHAT_SCENARIO_TEST_ISOLE").as_deref(), Some(dossier.as_os_str()),
+            "Ce scénario doit être lancé par son test parent isolé.");
+        assert_eq!(std::env::var_os("AICHAT_CONFIG_DIR").as_deref(),
+            Some(dossier.join("configuration").as_os_str()), "Configuration de test non isolée.");
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(dossier.join("exemple.rs"))
+            .unwrap().write_all(b"fn exemple() {}\n").unwrap();
+        let modele = crate::test_support::FauxModele::demarrer(vec![
+            crate::test_support::reponse_texte("Analyse : exemple.rs:1 existe."),
+            crate::test_support::reponse_texte("1. [Fichiers] exemple.rs:1 [Action] examiner [Vérification] test\n2. [Fichiers] exemple.rs:1 [Action] vérifier [Vérification] test"),
+            crate::test_support::reponse_texte("Travail terminé sans écriture."),
+        ]).await;
+        let yaml = format!(
+            "model: faux:codeur\nstream: false\nfunction_calling: true\nperm_level: r--\nsave: false\nsave_session: false\nclients:\n  - type: openai-compatible\n    name: faux\n    api_base: http://127.0.0.1:{}/v1\n    models:\n      - name: codeur\n        supports_function_calling: true\n        max_input_tokens: 32000\n",
+            modele.port
+        );
+        let mut cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        cfg.setup_model().unwrap();
+        cfg.creer_session_temporaire_pour_test();
+        let parent = Agent::integre_pour_test(&cfg, "code").unwrap();
+        cfg.agent = Some(parent);
+        let config: GlobalConfig = Arc::new(RwLock::new(cfg));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        lancer_auto(&config, create_abort_signal(), "Examiner exemple.rs", Some(tx)).await.unwrap();
+
+        assert_eq!(config.read().agent.as_ref().unwrap().name(), "code");
+        assert!(config.read().session.is_some());
+        let requetes = modele.requetes.lock();
+        assert_eq!(requetes.len(), 3);
+        let phase1 = requetes[0].to_string();
+        let phase2 = requetes[1].to_string();
+        let phase3 = requetes[2].to_string();
+        assert!(phase1.contains("Examiner exemple.rs"));
+        assert!(phase2.contains("Analyse : exemple.rs:1 existe."));
+        assert!(phase3.contains("Analyse : exemple.rs:1 existe."));
+        assert!(phase3.contains("[Action] examiner"));
+        assert!(!crate::todo::taches().is_empty(), "le plan doit alimenter .todo");
+        let mut lignes = Vec::new();
+        while let Ok(Progres::Ligne(ligne)) = rx.try_recv() { lignes.push(ligne); }
+        assert!(lignes.iter().any(|l| l.contains("Phase 1/3")));
+        assert!(lignes.iter().any(|l| l.contains("Phase 2/3")));
+        assert!(lignes.iter().any(|l| l.contains("Phase 3/3")));
+        drop(requetes);
+
+        // Chaque phase est suspendue pendant son appel au faux modèle avant
+        // l'interruption : aucune requête de la phase suivante ne doit partir.
+        for phase in 1..=3 {
+            let mut reponses = Vec::new();
+            for _ in 1..phase {
+                reponses.push(crate::test_support::reponse_texte("Rapport synthétique exemple.rs:1"));
+            }
+            reponses.push(json!({"__attente": true}));
+            let modele = crate::test_support::FauxModele::demarrer(reponses).await;
+            let yaml = format!(
+                "model: faux:codeur\nstream: false\nfunction_calling: true\nperm_level: r--\nsave: false\nsave_session: false\nclients:\n  - type: openai-compatible\n    name: faux\n    api_base: http://127.0.0.1:{}/v1\n    models:\n      - name: codeur\n        supports_function_calling: true\n        max_input_tokens: 32000\n",
+                modele.port
+            );
+            let mut cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+            cfg.setup_model().unwrap();
+            cfg.creer_session_temporaire_pour_test();
+            cfg.agent = Some(Agent::integre_pour_test(&cfg, "code").unwrap());
+            let config: GlobalConfig = Arc::new(RwLock::new(cfg));
+            let interruption = create_abort_signal();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let appel = lancer_auto(&config, interruption.clone(), "Tester l'interruption", Some(tx));
+            tokio::pin!(appel);
+            tokio::select! {
+                notification = tokio::time::timeout(std::time::Duration::from_secs(10), modele.requete_bloquee.notified()) => {
+                    notification.expect("le faux modèle n'a pas reçu la requête attendue");
+                }
+                resultat = &mut appel => panic!("arrêt inattendu avant l'interruption : {resultat:?}"),
+            }
+            interruption.set_ctrlc();
+            let resultat = tokio::time::timeout(std::time::Duration::from_secs(10), &mut appel)
+                .await.expect("l'interruption ne s'est pas propagée");
+            assert!(resultat.is_err(), "phase {phase} : l'interruption doit arrêter .auto");
+            assert_eq!(modele.requetes.lock().len(), phase, "une phase supplémentaire a été lancée");
+        }
+
+        // Appel natif complet du sous-agent, y compris son initialisation réelle.
+        // Le faux modèle forge volontairement un appel d'écriture interdit.
+        let modele = crate::test_support::FauxModele::demarrer(vec![
+            crate::test_support::reponse_outils(vec![
+                ("lecture", "fs_read", json!({"path": "exemple.rs"})),
+                ("ecriture", "fs_write", json!({"path": "interdit.txt", "content": "interdit"})),
+            ]),
+            crate::test_support::reponse_texte("La fonction est dans exemple.rs:1."),
+        ]).await;
+        let yaml = format!(
+            "model: faux:codeur\nstream: false\nfunction_calling: true\nperm_level: r--\nsave: false\nsave_session: false\nclients:\n  - type: openai-compatible\n    name: faux\n    api_base: http://127.0.0.1:{}/v1\n    models:\n      - name: codeur\n        supports_function_calling: true\n        max_input_tokens: 32000\n",
+            modele.port
+        );
+        let mut cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        cfg.setup_model().unwrap();
+        cfg.creer_session_temporaire_pour_test();
+        cfg.agent = Some(Agent::integre_pour_test(&cfg, "code").unwrap());
+        let config: GlobalConfig = Arc::new(RwLock::new(cfg));
+        let avant = format!("{:?}", config.read().session);
+        let appel = crate::function::ToolCall::new(
+            "sous_agent".into(), json!({"agent":"analyst", "mission":"Localise exemple"}), None,
+        );
+        let resultats = crate::function::eval_tool_calls_async(
+            &config, vec![appel], create_abort_signal()
+        ).await.unwrap();
+        assert_eq!(resultats[0].output["synthese"], "La fonction est dans exemple.rs:1.");
+        assert!(!dossier.join("interdit.txt").exists());
+        assert_eq!(avant, format!("{:?}", config.read().session));
+        let requetes = modele.requetes.lock();
+        assert_eq!(requetes.len(), 2);
+        assert!(requetes[1].to_string().contains("Outil interdit au sous-agent"));
+        assert!(requetes[1].to_string().contains("fn exemple()"));
+    }
+
     /// Construit un flux SSE OpenAI contenant soit des appels d’outils, soit une réponse texte.
     fn flux_sse_appels(appels: &[(&str, &str, Value)]) -> String {
         let mut sse = String::new();
