@@ -26,6 +26,7 @@ Le binaire s’appelle **`aichat-code`**. L’interface, les messages et la docu
 | **Génération de code** | `.codefile "<description>"` écrit un ou plusieurs fichiers dans le répertoire courant ; les agents équipés de `fs_write`/`fs_edit` créent et modifient des projets complets. |
 | **Agent `code`** | Routine de développement intégrée : lire avant de modifier, vérifier avec `cmd_run`, citer l’erreur exacte et relancer, ne pas annoncer un test non exécuté, reprendre après la pause de 40 tours. |
 | **Confort** | `.tools`, `.models`, `.rags`, `.cd`, `.help role`, sélecteurs interactifs pour `.role`, `.model`, `.rags`, `.agent`, messages et aides en français. |
+| **Contexte** | `.contexte` affiche une estimation du volume de la conversation et des résultats d’outils, sans afficher leur contenu. Les images, schémas d’outils et ajustements du fournisseur ne sont pas inclus ; la prochaine demande n’est pas encore comptée. |
 
 ## Installation
 

@@ -9,6 +9,7 @@ mod repl;
 mod serve;
 mod check;
 mod citations;
+mod contexte;
 mod memoire;
 mod snapshot;
 mod todo;

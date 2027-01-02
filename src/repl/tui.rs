@@ -1546,6 +1546,10 @@ pub async fn run_tui(
                                 Some(crate::snapshot::texte_commande(args))
                             }
                             ".todo" => Some(crate::todo::texte()),
+                            ".contexte" => Some(match crate::contexte::texte(config) {
+                                Ok(texte) => texte,
+                                Err(err) => format!("Erreur : {err:#}"),
+                            }),
                             _ if trimmed == ".memoire" || trimmed.starts_with(".memoire ") => {
                                 let args = trimmed.strip_prefix(".memoire").map(str::trim).filter(|v| !v.is_empty());
                                 Some(crate::memoire::texte_commande(args))

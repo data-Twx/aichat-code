@@ -29,7 +29,7 @@ const CODEFILE_PROMPT: &str = "Tu es un générateur de fichiers de code. À par
 d’abord une ligne « FILE: <chemin relatif du fichier> », puis un seul bloc de code Markdown contenant tout le contenu du fichier. \
 Répète ce motif pour chaque fichier. Aucun texte avant ni après, aucun commentaire d’explication hors du code.";
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 44]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 45]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Afficher ce guide d’aide", AssertState::pass()),
         ReplCommand::new(".models", "Lister les modèles disponibles (● = actif)", AssertState::pass()),
@@ -185,6 +185,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 44]> = LazyLock::new(|| {
         ReplCommand::new(".check", "Vérifier après chaque écriture : .check auto | <commande> | off", AssertState::pass()),
         ReplCommand::new(".auto", "Enchaîner analyse, plan puis exécution : .auto <objectif>", AssertState::pass()),
         ReplCommand::new(".memoire", "Mémoire du projet : .memoire | noter <texte> | effacer", AssertState::pass()),
+        ReplCommand::new(".contexte", "Afficher une estimation du contexte transmis au modèle", AssertState::pass()),
         ReplCommand::new(
             ".undo",
             "Annuler la dernière écriture (.undo) ou tout le dernier tour (.undo tour)",
@@ -274,6 +275,7 @@ pub async fn run_repl_command(
             ".diff" => println!("{}", crate::snapshot::diff_depot()),
             ".check" => println!("{}", crate::check::texte_commande(args)),
             ".memoire" => println!("{}", crate::memoire::texte_commande(args)),
+            ".contexte" => println!("{}", crate::contexte::texte(config)?),
             ".auto" => { lancer_auto(config, abort_signal.clone(), args.unwrap_or(""), None).await?; },
             ".perm" => match args {
                 None => println!("{}", config.read().perm_info()),
